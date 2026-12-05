@@ -1,13 +1,14 @@
 'use strict';
 
-/* 快瞳「国内版没开通」时回的是 HTTP 200 + body.status=402。
-   早先只查 HTTP 状态，会把没开通判成开通，每张图都被业务码挡回来。 */
+/* 快瞳默认只走全球版（birdGlobalType）。
+   早先是先探一次国内版（domesticBirdType）再回退，等于每张图前白跑一次；
+   国内版没开通时还可能被业务码 402 挡回来。现在默认直接全球版，
+   国内版只在显式配置 sites.kuaitong.scope = 'domestic' 时才用。 */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 
-let probeReply = 'not-offered'; // domesticBirdType 的空 body 探测回什么
 const hits = [];
 let tokenN = 0;
 
@@ -19,14 +20,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(o));
   };
-  if (p === '/s/api/getAccessToken') return json({ code: 0, status: 200, data: { access_token: 'TOK' + ++tokenN, expires_in: 604800 } });
+  if (p === '/s/api/getAccessToken') {
+    return json({ code: 0, status: 200, data: { access_token: 'TOK' + ++tokenN, expires_in: 604800 } });
+  }
+  // 国内版：这个账号本来就没开通，只要有人打过来就是 200 + body.status=402
   if (p === '/s/api/domesticBirdType') {
-    const type = String(req.headers['content-type'] || '');
-    if (type.includes('multipart')) {
-      // 真识别：默认也回 402，模拟「探测判通了、真调还是没开通」
-      return json({ code: 3002, status: 402, message: '尚未开通产品权限，请联系客服申请' });
-    }
-    return json(probeReply === 'not-offered' ? { code: 402, status: 402, message: '尚未开通产品权限，请联系客服申请' } : { code: 400, status: 400, message: '缺少图片参数' });
+    return json({ code: 3002, status: 402, message: '尚未开通产品权限，请联系客服申请' });
   }
   if (p === '/s/api/birdGlobalType') {
     return json({
@@ -52,33 +51,35 @@ test.before(async () => {
 
 test.after(() => server.close());
 
-const newSites = () => new Sites({ sites: { kuaitong: { accessKey: 'ak', accessSecret: 'sk' } }, sessions: {} });
+const newSites = (extra = {}) =>
+  new Sites({ sites: { kuaitong: { accessKey: 'ak', accessSecret: 'sk', ...extra } }, sessions: {} });
 const img = { buffer: Buffer.from('fake-jpeg'), mime: 'image/jpeg', filename: 'a.jpg' };
 
-test('探测拿到业务码 402 时，直接走全球版接口', async () => {
-  probeReply = 'not-offered';
+test('默认就是全球版，不探测国内版', async () => {
   hits.length = 0;
   const s = newSites();
   assert.equal(await s.kuaitongPath(), 'birdGlobalType');
-  assert.deepEqual(hits, ['/s/api/getAccessToken', '/s/api/domesticBirdType']);
+  assert.deepEqual(hits, [], '选路径不该发任何请求');
 });
 
-test('识别结果能解析出来（国内版没开通也不影响）', async () => {
-  probeReply = 'not-offered';
+test('识别只打全球版，一次都不发国内版', async () => {
+  hits.length = 0;
   const s = newSites();
   const items = await s.identifyKuaitong(img);
   assert.equal(items[0].latin, 'Motacilla alba');
   assert.equal(items[0].cn, '白鹡鸰');
   assert.equal(items[0].score, 92);
+  assert.deepEqual(hits, ['/s/api/getAccessToken', '/s/api/birdGlobalType']);
+  assert.ok(!hits.includes('/s/api/domesticBirdType'), '不该再发给国内版');
 });
 
-test('探测误判成「已开通」时，识别撞到业务 402 会自动切全球版重试', async () => {
-  probeReply = 'ok-but-identify-402';
+test('显式配 scope=domestic 才走国内版；没开通时退回全球版兜底一次', async () => {
   hits.length = 0;
-  const s = newSites();
+  const s = newSites({ scope: 'domestic' });
   assert.equal(await s.kuaitongPath(), 'domesticBirdType');
   const items = await s.identifyKuaitong(img);
   assert.equal(items[0].latin, 'Motacilla alba');
-  assert.ok(hits.includes('/s/api/birdGlobalType'), '应该补调全球版');
+  assert.ok(hits.includes('/s/api/domesticBirdType'), '配了国内版就该先走国内版');
+  assert.ok(hits.includes('/s/api/birdGlobalType'), '业务 402 要退回全球版');
   assert.equal(s.ktPath, 'birdGlobalType', '切换结果要记住，后面不再撞国内版');
 });
