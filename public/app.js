@@ -3025,9 +3025,11 @@ function archPreviewHtml(pre) {
   if (pre.truncated) bits.push(`一次最多处理 ${pre.scanned} 张，这次到上限了，剩下的可以再点一次`);
   const verb = pre.copy ? '复制' : '移动';
   const place = pre.copy ? '复制到' : '移动到';
-  const depth = pre.bySpecies ? '（到「种」级，每个物种一个文件夹）' : '（到「属」级，同属物种共用一个属文件夹）';
+  const depth = pre.bySpecies
+    ? '（只鉴定到目/科的图停在目/科文件夹；种级图片每个种一个文件夹）'
+    : '（只鉴定到目/科的图停在目/科文件夹；种级图片归进属文件夹）';
   return (
-    `<div>会${verb} <b>${pre.willMove}</b> 张图片（${pre.species} 个物种）${place} ` +
+    `<div>会${verb} <b>${pre.willMove}</b> 张图片（${pre.species} 个分类单元）${place} ` +
     `<span class="arch-destpath">${esc(pre.dest || '')}</span> 下的 ${pre.groups.length} 个分类文件夹${depth}：</div>` +
     (rows ? `<ul class="arch-groups">${rows}${more}</ul>` : '') +
     (bits.length ? `<div class="arch-sub">${bits.join('<br>')}</div>` : '') +

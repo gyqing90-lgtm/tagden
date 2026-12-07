@@ -932,15 +932,23 @@ function copyIntoDir(file, rootDir, segments) {
 
 /**
  * 归档的目录层级：界/门/纲/目/科/属，文件夹名写成「中文 拉丁」（见 lib/taxonomy.js）。
- * 默认只到属 —— 同属的物种归进同一个属文件夹，种名靠文件名区分。
- * bySpecies=true 时再往下一级到 种（界/门/纲/目/科/属/种），每个物种一个文件夹。
+ *
+ * 规则是「鉴定到哪一级，就停在哪一级」：
+ *   · 标签只给到「半翅目」→ 界/门/纲/目，图就放在目文件夹里；
+ *   · 标签给到「蝽科」    → 界/门/纲/目/科；
+ *   · 标签是种名          → 到属为止；bySpecies=true 时再往下建一个「中文 学名」的种文件夹。
+ * 这样想深入某个目或科时，打开那个文件夹就能看到这一层归好的图，而不是一堆空壳子目录。
+ *
  * 查不到分类（没学名、没联网、iNat 和 GBIF 都没有）时退回「未分类/<物种名>」，
  * 照片照样搬得动，只是位置不理想，界面上会提示有多少张是这样。
  */
 function archiveSegments(rec, t, bySpecies) {
-  const segs = TAXO.pathSegments(rec);
+  // 标签名正好是某一级阶元名（目/科/属…）→ 只归到那一级
+  const stop = TAXO.identifiedRank(rec, t.cn, t.latin);
+  const segs = TAXO.pathSegments(rec, stop || undefined);
   if (segs.length) {
-    if (bySpecies) {
+    // 鉴定到目/科/属的，不再硬加种文件夹（那会拼出「半翅目/半翅目」这种套娃）
+    if (!stop && bySpecies) {
       const sp = speciesSegName(t.cn, t.latin);
       if (sp) segs.push(sp);
     }
