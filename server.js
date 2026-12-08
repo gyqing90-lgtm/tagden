@@ -2574,8 +2574,12 @@ function walkImageFiles(root, maxDepth) {
 const ARCH_JOBS = new Map();
 
 function startArchiveJob(body) {
+  // 顺手清掉没人取结果的老任务：用户中途关掉弹层时，结果不会有人来读，
+  // 不清就会跟着进程一直留着（几万张的结果对象不小）。
+  const cutoff = Date.now() - 3600 * 1000;
+  for (const [k, v] of ARCH_JOBS) if (v.finished && v.startedAt < cutoff) ARCH_JOBS.delete(k);
   const id = 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-  const job = { id, phase: 'queued', total: 0, done: 0, startedAt: 0, finished: false, result: null, error: null };
+  const job = { id, phase: 'queued', total: 0, done: 0, detail: '', startedAt: Date.now(), finished: false, result: null, error: null };
   ARCH_JOBS.set(id, job);
   (async () => {
     try {
@@ -2583,6 +2587,7 @@ function startArchiveJob(body) {
         if (p.phase) job.phase = p.phase;
         if (p.total != null) job.total = p.total;
         if (p.done != null) job.done = p.done;
+        if (p.detail != null) job.detail = p.detail;
       });
       job.phase = 'done';
       job.result = r;
@@ -2599,7 +2604,7 @@ function startArchiveJob(body) {
 function getArchiveJob(id) {
   const job = ARCH_JOBS.get(id);
   if (!job) return { ok: false, error: '任务不存在或已结束' };
-  const out = { ok: true, id: job.id, phase: job.phase, total: job.total, done: job.done, finished: job.finished };
+  const out = { ok: true, id: job.id, phase: job.phase, total: job.total, done: job.done, detail: job.detail || '', finished: job.finished };
   if (job.finished) {
     if (job.error) out.error = job.error;
     else out.result = job.result;
@@ -2669,43 +2674,58 @@ async function apiArchive(body, onProgress) {
 
   const todo = [];
   let skipped = 0;
-  if (onProgress) onProgress({ phase: '扫描与读取标签', total: files.length, done: 0 });
-  let scanIdx = 0;
-  for (const full of files) {
-    scanIdx += 1;
-    // 每 50 张让出一次事件循环：读标签是同步 IO，不 yield 的话轮询接口读不到进度
-    if (onProgress && scanIdx % 50 === 0) {
-      onProgress({ done: scanIdx });
-      await new Promise((r) => setImmediate(r));
-    }
+  if (onProgress) onProgress({ phase: '读取图片标签', total: files.length, done: 0 });
+  /*
+   * 只读文件头（最多 1MB），不整读原图 —— 这是几万张照片归档最慢的一段。
+   * 旧写法用 IMG.readLabel 会把每张 10–20MB 的原图整个读进内存，3 万张就是几百 GB 的 IO；
+   * 标签（XMP）只写在文件开头的 APP1 段里，读头 128KB 就够，并发 8 个再叠一层。
+   */
+  let scanDone = 0;
+  await mapLimit(files, 8, async (full) => {
     let label = null;
     try {
-      label = IMG.readLabel(full);
+      label = await IMG.readLabelFastAsync(full);
     } catch {
+      label = null;
+    }
+    if (!label) {
       skipped += 1;
-      continue;
+    } else {
+      // 先看写进图的标签；没有标签就退回文件名 —— 很多人的图从相机/别的软件出来时就叫
+      // 「东亚豆粉蝶(Colias poliographus)_441A8990」，文件名本身就是鉴定证据。
+      let { cn, latin } = splitNameFields(label);
+      if (!cn && !latin) {
+        const f = nameFieldsFromFile(path.basename(full));
+        cn = f.cn;
+        latin = f.latin;
+      }
+      const species = speciesFolder(cn, latin);
+      if (species) {
+        todo.push({ file: full, species, cn, latin: latin || pickLatin(label.keywords) });
+      } else {
+        skipped += 1;
+      }
     }
-    // 先看写进图的标签；没有标签就退回文件名 —— 很多人的图从相机/别的软件出来时就叫
-    // 「东亚豆粉蝶(Colias poliographus)_441A8990」，文件名本身就是鉴定证据。
-    let { cn, latin } = splitNameFields(label || {});
-    if (!cn && !latin) {
-      const f = nameFieldsFromFile(path.basename(full));
-      cn = f.cn;
-      latin = f.latin;
+    scanDone += 1;
+    // 每 40 张报一次进度并让出事件循环，轮询接口才读得到
+    if (onProgress && scanDone % 40 === 0) {
+      onProgress({ done: scanDone });
+      await new Promise((r) => setImmediate(r));
     }
-    const species = speciesFolder(cn, latin);
-    if (!species) {
-      skipped += 1;
-      continue;
-    }
-    todo.push({ file: full, species, cn, latin: latin || pickLatin(label?.keywords) });
-  }
+  });
+  if (onProgress) onProgress({ done: files.length });
 
-  // 分类阶元：同一学名只查一次（lib/taxonomy.js 里还有落盘缓存，查过就不联网）。
-  // 这一步可能要几秒（首次），之后全走缓存。
-  // 查分类这一步没法细分进度（批量联网），用不确定进度条表示
-  if (onProgress) onProgress({ phase: '查询分类（首次要联网）', total: 0, done: 0 });
-  const taxo = await TAXO.resolve(todo.map((t) => ({ latin: t.latin, cn: t.cn || t.species })));
+  /*
+   * 分类阶元：**先本地名录、再联网**。
+   * lib/taxonomy.js 里顺序本来就是「落盘缓存 → backbone_中文.sqlite → iNat → GBIF」，
+   * 这里把每一段的名字数量都报给进度条，几万个名字卡在哪一步一眼能看出来。
+   * 同一学名只查一次，所以这一步的规模是「不同物种数」，不是照片数。
+   */
+  if (onProgress) onProgress({ phase: '查询分类', total: 0, done: 0 });
+  const taxo = await TAXO.resolve(
+    todo.map((t) => ({ latin: t.latin, cn: t.cn || t.species })),
+    { onProgress: (p) => { if (onProgress) onProgress(p); } },
+  );
 
   const move = [];
   const groups = new Map();
@@ -2805,6 +2825,8 @@ async function apiArchive(body, onProgress) {
     species: new Set(move.map((t) => t.species)).size,
     // 查不到分类、只能落到「未分类」的张数
     unknown,
+    // 分类的来源：本地名录命中多少、联网查了多少（界面上给用户一个交代）
+    taxo: taxo.stats || { local: 0, net: 0, cached: 0 },
     groups: [...groups.entries()]
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh')),
@@ -4641,8 +4663,9 @@ async function handleApi(req, res, pathname, q) {
 
   if (pathname === '/api/archive' && req.method === 'POST') {
     const body = await readJson(req);
-    // 实际归并（apply:true）改成后台任务，前端轮询进度条；预览（apply:false）仍同步返回
-    if (body.apply === true) {
+    // 实际归并（apply:true）与「预览」（job:true）都走后台任务，前端轮询同一个进度条；
+    // 几万张照片的预览本身也要扫标签 + 查分类几十秒，同步请求会让界面像卡死。
+    if (body.apply === true || body.job === true) {
       try {
         const id = startArchiveJob(body);
         return sendJson(res, 200, { ok: true, jobId: id });

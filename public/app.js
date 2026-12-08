@@ -3022,6 +3022,9 @@ function archPreviewHtml(pre) {
   if (pre.already) bits.push(`已经在分类文件夹里的 <b>${pre.already}</b> 张（跳过）`);
   if (pre.skipped) bits.push(`没有物种名的 <b>${pre.skipped}</b> 张（跳过）`);
   if (pre.unknown) bits.push(`查不到分类的 <b>${pre.unknown}</b> 张（放进「未分类」）`);
+  if (pre.taxo && (pre.taxo.local || pre.taxo.net)) {
+    bits.push(`分类来源：本地名录 <b>${pre.taxo.local}</b> 个，联网 <b>${pre.taxo.net}</b> 个`);
+  }
   if (pre.truncated) bits.push(`一次最多处理 ${pre.scanned} 张，这次到上限了，剩下的可以再点一次`);
   const verb = pre.copy ? '复制' : '移动';
   const place = pre.copy ? '复制到' : '移动到';
@@ -3039,17 +3042,29 @@ function archPreviewHtml(pre) {
 
 /**
  * 预览 + 确认入口：范围在「按分类归档」页面勾好，这里只负责把结果说清楚。
+ *
+ * 预览也走后台任务（job:true）：几万张照片光「扫标签 + 查分类」就要几十秒，
+ * 同步请求期间界面既没进度也点不动，看着就像软件死了。现在统一显示进度条。
  */
 async function archPreviewFlow(body) {
   ARCH.payload = { ...body, apply: true };
-  $('archPreviewStep').hidden = false;
-  $('archPreviewText').innerHTML = '<span class="spin"></span> 正在查分类…（第一次要联网，可能几十秒）';
+  $('archPreviewStep').hidden = true;
+  $('archProgress').hidden = false;
+  setArchProgress(null, '准备中…', '');
   $('archGo').textContent = '开始归档';
   $('archGo').disabled = true;
   $('archMask').classList.add('show');
 
   try {
-    const pre = await post('/api/archive', { ...body, apply: false });
+    const start = await post('/api/archive', { ...body, apply: false, job: true });
+    if (!start.ok) throw new Error(start.error || '无法开始扫描');
+    const pre = await pollArchJob(start.jobId, (j) => {
+      const pct = j.total ? Math.min(100, Math.round((j.done / j.total) * 100)) : null;
+      setArchProgress(pct, j.phase || '处理中…', archProgressLabel(j));
+    });
+    $('archProgress').hidden = true;
+    $('archPreviewStep').hidden = false;
+    if (!pre) throw new Error('没有拿到扫描结果');
     if (!pre.willMove) {
       const why = pre.exists
         ? `目标文件夹里已经有这 ${pre.exists} 张了，不用再归并一次`
@@ -3065,6 +3080,8 @@ async function archPreviewFlow(body) {
     $('archPreviewText').innerHTML = archPreviewHtml(pre);
     $('archGo').disabled = false;
   } catch (err) {
+    $('archProgress').hidden = true;
+    $('archPreviewStep').hidden = false;
     toast(err.message, 4200);
     archClose();
   }
@@ -3084,18 +3101,10 @@ async function archApply() {
   try {
     const start = await post('/api/archive', ARCH.payload); // payload.apply===true → 后台任务
     if (!start.ok) throw new Error(start.error || '无法启动归并');
-    const id = start.jobId;
-    let last = null;
-    while (true) {
-      const j = await api(`/api/archive/job/${encodeURIComponent(id)}`);
-      if (!j.ok) throw new Error(j.error || '任务查询失败');
-      last = j;
-      if (j.finished) break;
+    const r = await pollArchJob(start.jobId, (j) => {
       const pct = j.total ? Math.min(100, Math.round((j.done / j.total) * 100)) : null;
-      setArchProgress(pct, j.phase || '处理中…', j.total ? `${j.done}/${j.total}` : '');
-      await sleepMs(280);
-    }
-    const r = last.result;
+      setArchProgress(pct, j.phase || '处理中…', archProgressLabel(j));
+    });
     setArchProgress(100, '完成', '');
     archClose();
     await loadDir(S.dir);
@@ -3115,6 +3124,26 @@ async function archApply() {
     btn.disabled = false;
     btn.textContent = '开始归档';
   }
+}
+
+/** 归档任务轮询：预览和实际归并共用，界面上的进度条就靠它更新 */
+async function pollArchJob(id, onTick) {
+  for (;;) {
+    const j = await api(`/api/archive/job/${encodeURIComponent(id)}`);
+    if (!j.ok) throw new Error(j.error || '任务查询失败');
+    if (onTick) onTick(j);
+    if (j.finished) {
+      if (j.error) throw new Error(j.error);
+      return j.result;
+    }
+    await sleepMs(250);
+  }
+}
+
+/** 进度条下面那行：已完成/总数 · 细节（比如「名录命中 320，待联网 40」） */
+function archProgressLabel(j) {
+  const count = j.total ? `${j.done}/${j.total}` : '';
+  return [count, j.detail || ''].filter(Boolean).join(' · ');
 }
 
 function setArchProgress(pct, phase, count) {
@@ -3266,6 +3295,11 @@ function archLocalPaint() {
     el.textContent = `本地名录：已接入（${base}${gb}）`;
     el.title = `本地名录优先：${s.dbFile}\n归档/统计解析分类先查它，查不到才联网`;
     el.classList.add('arch-local-ok');
+  } else if (s.cloudOnly) {
+    // 文件在、但只是 OneDrive 的「仅在线」占位：不是没装，是被云端收走了本地副本
+    el.textContent = '本地名录：在 OneDrive 云端，本次改用联网';
+    el.title = (s.error || '') + '\n右键 backbone_中文.sqlite →「始终保留在此设备上」，下完重启本程序即可离线秒查';
+    el.classList.remove('arch-local-ok');
   } else {
     el.textContent = `本地名录：${s.error || '未接入'}`;
     el.title = `${s.error || '没找到 Chinese-Latin'}\n点「本地名录」选 Chinese-Latin 文件夹，归档就不用联网了`;
@@ -3308,14 +3342,22 @@ function taxoPaint() {
 
   const st = (TAXO.setup && TAXO.setup.state) || {};
   const waiting = st.phase === 'waiting' || st.phase === 'extract';
+  const cloudOnly = !!s.cloudOnly;
   const btn = $('taxoDlGet');
   const imp = $('taxoDlImport');
-  if (btn) btn.textContent = waiting ? '取消等待' : '从百度网盘下载';
-  if (imp) imp.hidden = waiting;
+  // 名录就在本机、只是没下载副本：别让他再去网盘下一份
+  if (btn) {
+    btn.hidden = cloudOnly;
+    btn.textContent = waiting ? '取消等待' : '从百度网盘下载';
+  }
+  if (imp) imp.hidden = waiting || cloudOnly;
 
   const txt = $('taxoDlTipTxt');
   if (!txt) return;
-  if (st.phase === 'waiting') {
+  if (cloudOnly) {
+    txt.innerHTML = '<span class="warn">名录库在 OneDrive 云端（未下载到本机）</span>　这次先用联网查分类。'
+      + '想恢复离线秒查：右键 <b>backbone_中文.sqlite</b> →「始终保留在此设备上」，下完重启本程序即可。';
+  } else if (st.phase === 'waiting') {
     txt.innerHTML = `<span class="warn">正在等下载完成（已等 ${taxoDur((st.elapsed || 0) / 1000)}）</span>`
       + '　下好会自动解压并接入，不用回来点按钮。';
   } else if (st.phase === 'extract') {
@@ -3602,8 +3644,10 @@ async function archRunClick() {
     if (sel.length) body.folders = sel;
   }
   if (dest) body.dest = dest;
-  // 没接本地名录先提醒一次：不装的话每张图都要联网查分类，几千张能等到怀疑人生
-  if (ARCH.local && ARCH.local.ok === false && !TAXO.hideTip) {
+  // 没接本地名录先提醒一次：不装的话每张图都要联网查分类，几千张能等到怀疑人生。
+  // 「名录文件在、只是还在 OneDrive 云端」不算没接 —— 那种情况弹下载框没用，
+  // 该提示用户把文件变成本地副本（见 archLocalPaint / taxoPaint）。
+  if (ARCH.local && ARCH.local.ok === false && !ARCH.local.cloudOnly && !TAXO.hideTip) {
     taxoGuardRun(body);
     return;
   }
