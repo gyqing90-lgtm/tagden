@@ -302,6 +302,21 @@ if (!config.seedXingsePurged) {
   persistConfig();
 }
 
+/* 百度改成「默认关」：以前它写在四个方案的默认名单里，用户只要点过任意一个站点开关，
+   那份默认名单就整体落进了 config.ui.picks；不清掉的话升级后照旧每张都问百度、按次计费。
+   只清一次（picksV=2）——之后用户自己手动点开的百度会留在 picks 里，不再被这段清掉。 */
+if ((Number(config.ui?.picksV) || 0) < 2) {
+  const ui = config.ui || (config.ui = {});
+  const picks = ui.picks;
+  if (picks && typeof picks === 'object') {
+    for (const k of Object.keys(picks)) {
+      if (Array.isArray(picks[k])) picks[k] = picks[k].filter((x) => !/^baidu-/.test(String(x)));
+    }
+  }
+  ui.picksV = 2;
+  persistConfig();
+}
+
 /* 豆包（火山方舟）和懂鸟（HHOLOVE）的 API Key 用的是作者个人额度，v0.9.3 起不再内嵌进种子
    —— 谁拿到 exe 都能把 Key 提出来刷，额度有限且按次计费。
    老版本已经把种子写进 config.json 的机器，这里按 SHA-256 指纹清一次（只留指纹不存原文）：
@@ -464,7 +479,9 @@ function siteReady(key) {
 /* 识别方案：一次把「这批照片大概是什么」说清楚，背后自动挑站点
  *
  * sources  —— 这个类群该问的站（按「本门类 → 动物兜底 → 通用」排），默认全开
- * optional —— 能问但默认关的。目前只有豆包：它靠大模型自由发挥，结论容易发散，
+ * off      —— 能问但**默认关**的站：按次计费、结论又容易发散，进默认名单等于替用户花钱。
+ *             用户点开过一次就记进 picks，之后一直算开着（不像 optional 那样换方案就收回）。
+ * optional —— 能问但连「记住」都不给的站。目前只有豆包：它靠大模型自由发挥，结论容易发散，
  *             而且按次计费，所以不进默认名单，需要的人自己点开。
  */
 const PRESETS = [
@@ -473,6 +490,7 @@ const PRESETS = [
     name: '植物',
     hint: '专问植物，通用站兜底',
     sources: ['iplant', 'plantnet', 'quarryman-plant', 'quarryman-rose', 'duoshi-plant', 'baidu-plant', 'xingse', 'inaturalist'],
+    off: ['baidu-plant'],
     optional: ['doubao'],
   },
   {
@@ -480,6 +498,7 @@ const PRESETS = [
     name: '昆虫',
     hint: '专问昆虫，动物站兜底',
     sources: ['quarryman', 'butterflyai', 'butterflyai-butterfly', 'duoshi', 'baidu-animal', 'inaturalist'],
+    off: ['baidu-animal'],
     optional: ['doubao'],
   },
   {
@@ -487,6 +506,7 @@ const PRESETS = [
     name: '鸟类',
     hint: '专问鸟类，动物站兜底',
     sources: ['dongniao', 'kuaitong', 'duoshi-bird', 'duoshi', 'baidu-animal', 'inaturalist'],
+    off: ['baidu-animal'],
     optional: ['doubao'],
   },
   {
@@ -501,6 +521,7 @@ const PRESETS = [
     name: '两栖爬行',
     hint: '专问两栖爬行，动物站兜底',
     sources: ['dongniao-herp', 'quarryman-snake', 'duoshi', 'baidu-animal', 'inaturalist'],
+    off: ['baidu-animal'],
     optional: ['doubao'],
   },
 ];
@@ -508,7 +529,8 @@ const PRESETS = [
 /** 某个方案下「可以问的所有站」与「默认问哪些站」 */
 function presetAll(presetKey) {
   const p = PRESETS.find((x) => x.key === presetKey) || PRESETS[0];
-  return { preset: p.key, def: p.sources, all: [...p.sources, ...(p.optional || [])] };
+  const off = new Set(p.off || []);
+  return { preset: p.key, def: p.sources.filter((k) => !off.has(k)), all: [...p.sources, ...(p.optional || [])] };
 }
 
 /**
@@ -3650,13 +3672,22 @@ function apiState() {
     // 认自己用的唯一标识：端口被占时靠它分清「是另开的一个我」还是「另一个软件」
     app: { id: 'tagden', name: '物种标注工坊', version: VERSION },
     port: config.port,
-    presets: PRESETS.map((p) => ({
-      ...p,
-      sources: p.sources,
-      optional: p.optional || [],
-      // 「默认开几个」按当前账号配置算，前端选方案时先给个预期
-      ready: p.sources.filter(siteReady).length,
-    })),
+    presets: PRESETS.map((p) => {
+      const off = new Set(p.off || []);
+      const def = p.sources.filter((k) => !off.has(k));
+      return {
+        ...p,
+        sources: p.sources,
+        optional: p.optional || [],
+        off: p.off || [],
+        // 默认名单（不含「能问但默认关」的百度）
+        def,
+        // 「默认开几个」按当前账号配置算，前端选方案时先给个预期
+        ready: def.filter(siteReady).length,
+        // 连默认关的那些一起算，想知道「最多能问几个」时用
+        allReady: p.sources.filter(siteReady).length,
+      };
+    }),
     current: { preset: src.preset, sources: src.sources, requested: src.requested, available: src.available },
     siteMeta: Object.values(SITE_META)
       .filter((m) => !m.verify)
